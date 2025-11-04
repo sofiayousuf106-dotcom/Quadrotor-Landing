@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+import time
+import math
+import matplotlib.pyplot as plt
+from pymavlink import mavutil
+
+# ==============================
+# Configuration
+# ==============================
+TARGET_ALT_M = 2.0
+CIRCLE_RADIUS_M = 2.0
+CIRCLE_SPEED_DEG_PER_SEC = 30  # degrees per second
+CONN_STR = 'udp:127.0.0.1:14551'
+COMMAND_RATE_HZ = 10  # command frequency (Hz) - increase for smoother velocity commands
+
+# ==============================
+# MAVLink Utility Functions
+# ==============================
+def wait_heartbeat(master):
+    print("Waiting for heartbeat...")
+    master.wait_heartbeat()
+    print(f"Heartbeat from system {master.target_system} component {master.target_component}")
+
+def set_mode(master, mode_name):
+    modes = master.mode_mapping()
+    mode_id = modes[mode_name]
+    for _ in range(10):
+        master.mav.set_mode_send(master.target_system,
+            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode_id)
+        hb = master.recv_match(type='HEARTBEAT', blocking=True, timeout=1)
+        if hb and mavutil.mode_string_v10(hb) == mode_name:
+            print(f"Mode set to {mode_name}")
+            return
+
+def arm_and_wait(master, arm=True):
+    master.mav.command_long_send(
+        master.target_system, master.target_component,
+        mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+        1 if arm else 0, 0,0,0,0,0,0)
+    while True:
+        hb = master.recv_match(type='HEARTBEAT', blocking=True, timeout=1)
+        if hb:
+            armed = (hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED) != 0
+            if armed == arm:
+                print("Armed." if arm else "Disarmed.")
+                return
+
+def request_streams(master):
+    master.mav.command_long_send(
+        master.target_system, master.target_component,
+        mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+        mavutil.mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT,
+        1_000_000 // 10, 0,0,0,0,0)
+
+def read_relative_alt(master):
+    msg = master.recv_match(type='GLOBAL_POSITION_INT', blocking=True, timeout=1)
+    return msg.relative_alt / 1000.0 if msg else None
+
+def takeoff(master, alt_m):
+    print(f"Takeoff to {alt_m} m...")
+    master.mav.command_long_send(
+        master.target_system, master.target_component,
+        mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0,
+        0,0,0,0, 0,0,alt_m)
+
+def send_velocity(master, vx, vy, vz):
+    """
+    Send velocity setpoint in LOCAL_NED frame.
+    vx: velocity North (m/s)
+    vy: velocity East  (m/s)
+    vz: velocity Down  (m/s) -> positive down
+    """
+    # type_mask: ignore position (x,y,z) and acceleration, use only velocities
+    # 0b0000111111000111 -> binary mask that disables position (x,y,z), accel, yaw/yaw_rate so only vx,vy,vz respected
+    type_mask = 0b0000111111000111
+    master.mav.set_position_target_local_ned_send(
+        int(time.time() * 1e6),
+        master.target_system,
+        master.target_component,
+        mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+        type_mask,
+        0, 0, 0,      # x, y, z positions (ignored)
+        vx, vy, vz,   # vx, vy, vz in m/s
+        0, 0, 0,      # afx, afy, afz (ignored)
+        0, 0          # yaw, yaw_rate (ignored)
+    )
+
+def land(master):
+    print("Landing...")
+    set_mode(master, "LAND")
+
+# ==============================
+# Main Function
+# ==============================
+def main():
+    master = mavutil.mavlink_connection(CONN_STR)
+    wait_heartbeat(master)
+    request_streams(master)
+
+    set_mode(master, "GUIDED")
+    arm_and_wait(master, True)
+    takeoff(master, TARGET_ALT_M)
+
+    # Wait until target altitude reached
+    while True:
+        alt = read_relative_alt(master)
+        if alt and alt >= TARGET_ALT_M * 0.95:
+            print("Reached target altitude")
+            break
+        time.sleep(0.5)
+
+    # ------------------------------
+    # Circular Trajectory Flight (velocity-based)
+    # ------------------------------
+    print("Flying in a circular path (velocity-based commands)...")
+    start_time = time.time()
+    omega_rad_s = math.radians(CIRCLE_SPEED_DEG_PER_SEC)       # angular speed (rad/s)
+    CIRCLE_DURATION = (2 * math.pi) / omega_rad_s              # seconds for one full circle
+    dt = 1.0 / COMMAND_RATE_HZ
+
+    # Store commanded trajectory (we log the theoretical commanded positions for plotting)
+    north_history = []
+    east_history = []
+
+    while True:
+        elapsed = time.time() - start_time
+        if elapsed > CIRCLE_DURATION:
+            break
+
+        angle = omega_rad_s * elapsed          # radians
+        # Tangential speed magnitude = omega * radius
+        v_tangential = omega_rad_s * CIRCLE_RADIUS_M
+
+        # Velocity in NED: vx = -v * sin(angle), vy = v * cos(angle)
+        vx = -v_tangential * math.sin(angle)   # North velocity (m/s)
+        vy =  v_tangential * math.cos(angle)   # East velocity (m/s)
+        vz = 0.0                               # keep altitude (no vertical velocity), positive-down convention -> 0
+
+        send_velocity(master, vx, vy, vz)
+
+        # Save theoretical commanded position (for plotting) - compute exact circle coords
+        north = CIRCLE_RADIUS_M * math.cos(angle)
+        east  = CIRCLE_RADIUS_M * math.sin(angle)
+        north_history.append(north)
+        east_history.append(east)
+
+        time.sleep(dt)
+
+    # ------------------------------
+    # Stop motion (send zero velocities briefly) then land
+    # ------------------------------
+    print("Circle complete, stopping motion and initiating landing...")
+    # Send zero velocity a few times to ensure autopilot stops tangential motion
+    for _ in range(5):
+        send_velocity(master, 0.0, 0.0, 0.0)
+        time.sleep(0.1)
+
+    land(master)
+
+    while True:
+        alt = read_relative_alt(master)
+        if alt and alt <= 0.2:
+            break
+        time.sleep(0.5)
+
+    arm_and_wait(master, False)
+    print("Done.")
+
+    # ------------------------------
+    # Plot Trajectory (commanded)
+    # ------------------------------
+    plt.figure()
+    plt.plot(east_history, north_history, '-', linewidth=2)
+    plt.title("Commanded Drone Circular Trajectory (North vs East)")
+    plt.xlabel("East (m)")
+    plt.ylabel("North (m)")
+    plt.axis('equal')
+    plt.grid(True)
+    plt.show()
+
+if __name__ == "__main__":
+    main()
